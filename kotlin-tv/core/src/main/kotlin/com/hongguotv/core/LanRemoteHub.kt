@@ -97,7 +97,9 @@ class LanRemoteHub(
     private val heartbeatMs: Long = 15_000,
     private val watchdogMs: Long = 40_000,
     private val snapshotIntervalMs: Long = 400,
-    private val cmdRateLimit: Int = 20,
+    // 指针每帧一条命令（手机端 33ms 一帧 ≈ 30 次/秒），按 20 次/秒限制会周期性丢帧，
+    // 表现成「移动光标偶尔卡一下」（2026-12-13 实测）。放宽到 60，仍能挡住失控客户端。
+    private val cmdRateLimit: Int = 60,
     /** 诊断出口：连上后把连接生命周期的关键节点吐出去，Android 侧接到 logcat。默认关闭。 */
     private val trace: ((String) -> Unit)? = null
 ) : Closeable {
@@ -258,6 +260,11 @@ class LanRemoteHub(
             method == "GET" && route == "/cover" -> {
                 allowOrigin(socket, headers) ?: return
                 serveCover(socket, query)
+            }
+            // 能力探测：手机端据此决定用绝对指向还是退回相对位移
+            method == "GET" && route == "/caps" -> {
+                allowOrigin(socket, headers) ?: return
+                reply(socket, 200, "{\"pointerAbs\":true,\"pointerCenter\":true}", "application/json")
             }
             method == "GET" && route == "/i18n" -> {
                 allowOrigin(socket, headers) ?: return
@@ -655,8 +662,11 @@ class LanRemoteHub(
             append("Content-Type: ").append(contentType).append("\r\n")
             append("Content-Length: ").append(payload.size).append("\r\n")
             append("Connection: close\r\n")
-            // 封面基本不变，让手机自己留一天，来回切浏览模式不用每次重下
-            append("Cache-Control: private, max-age=86400\r\n")
+            // 封面基本不变，让手机自己留一天；但页面本体与接口必须不缓存——
+            // 否则手机里留着旧 HTML，新版遥控页（如触控板/灵敏度）刷新都看不到（2026-12-12 实踩）
+            if(contentType.startsWith("text/html") || contentType.startsWith("application/json"))
+                append("Cache-Control: no-store, must-revalidate\r\n")
+            else append("Cache-Control: private, max-age=86400\r\n")
             append("X-Content-Type-Options: nosniff\r\n\r\n")
         }
         runCatching {

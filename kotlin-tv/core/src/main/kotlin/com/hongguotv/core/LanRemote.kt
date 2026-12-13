@@ -72,6 +72,27 @@ sealed class RemoteCommand {
     data class Resume(val id: String) : RemoteCommand()
 
     /**
+     * 手机触控板（指针）指令：dx/dy 是相对位移，按 ±1 归一化（1 = 一次移动半屏左右），
+     * tap=true 表示在光标当前位置点击。界面层自己维护光标坐标，协议只传增量。
+     */
+    data class Pointer(
+        val dx: Float,
+        val dy: Float,
+        val tap: Boolean,
+        /** 归中：把光标直接放回屏幕中心，此时 dx/dy 忽略。 */
+        val center: Boolean = false,
+        /** 隐藏光标：切走触摸/指向模式时立刻收起，不等 3 秒自动隐藏。 */
+        val hide: Boolean = false
+    ) : RemoteCommand()
+
+    /**
+     * 绝对指向：x/y 是 0..1 的屏幕比例（陀螺仪用）。
+     * 与 [Pointer] 的相对位移不同，它直接决定光标位置，不做累加：
+     * 手机指哪就是哪，不会因为漂移或丢帧越走越偏。
+     */
+    data class PointerAbs(val x: Float, val y: Float) : RemoteCommand()
+
+    /**
      * 直接跳到一级模块。
      *
      * 参数用稳定英文键而不是中文名：界面文案改名（「片源」→「三方源」）不该让外部桥接失效，
@@ -319,6 +340,28 @@ object RemoteProtocol {
                 val key = json.optString("key").lowercase()
                 if(key !in DPAD_KEYS) null
                 else RemoteCommand.Dpad(key, (long(json, "hold") ?: 0L).coerceIn(0, 5000))
+            }
+            "pointer-abs" -> {
+                val x = double(json, "x")?.toFloat()
+                val y = double(json, "y")?.toFloat()
+                when {
+                    x == null || y == null -> null
+                    x.isNaN() || y.isNaN() -> null
+                    x < 0f || x > 1f || y < 0f || y > 1f -> null
+                    else -> RemoteCommand.PointerAbs(x, y)
+                }
+            }
+            "pointer" -> {
+                val tap = json.optBoolean("tap", false)
+                val center = json.optBoolean("center", false)
+                val dx = double(json, "dx")?.toFloat() ?: 0f
+                val dy = double(json, "dy")?.toFloat() ?: 0f
+                when {
+                    dx.isNaN() || dy.isNaN() -> null
+                    kotlin.math.abs(dx) > 1f || kotlin.math.abs(dy) > 1f -> null
+                    !tap && !center && !json.optBoolean("hide", false) && dx == 0f && dy == 0f -> null
+                    else -> RemoteCommand.Pointer(dx, dy, tap, center, json.optBoolean("hide", false))
+                }
             }
             "back" -> RemoteCommand.Back
             "menu" -> RemoteCommand.Menu(json.optBoolean("long", false))

@@ -369,6 +369,11 @@ class MainActivity: Activity() {
     private lateinit var shell: FrameLayout
     /** 过渡层专用宿主：页面重建不影响它，避免两段加载之间闪一下。 */
     private lateinit var overlay: FrameLayout
+    /** 手机触控板的光标位置（屏幕像素）。NaN = 还没用过，第一次移动时落在屏幕中心。 */
+    private var pointerX=Float.NaN
+    private var pointerY=Float.NaN
+    /** 手机触控板自绘光标：Android 不会替合成事件画指针，只能自己画一个。 */
+    private var pointerCursor: View?=null
     /** 过渡块整块的呼吸动画（与详情页 loadingBlock 一致）。 */
     private var freezePulse: ObjectAnimator?=null
     /** 自由刷剧入场页的呼吸动画（撤场时要停）。 */
@@ -1163,6 +1168,9 @@ class MainActivity: Activity() {
         (io as? java.util.concurrent.ThreadPoolExecutor)?.purge()
     }
     private fun invalidatePage() {
+        pointerX=Float.NaN; pointerY=Float.NaN
+        pointerCursor?.let { if(it.parent!=null) (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        pointerCursor=null
         generation++; cancelWork(); artwork.cancelPage()
     }
     private fun releaseCatalogViews() {
@@ -8470,6 +8478,24 @@ class MainActivity: Activity() {
      * stopForSleep 和三方播放器里各写一遍，语义互相覆盖；遥控要求「电视暂停但手机上还有人连着」
      * 时依然常亮，两处各自开关会打架，所以先收敛成一个函数。
      */
+    /** 播放期间兜底防息屏（issue #55）：三星电视的 Waydroid 里 KEEP_SCREEN_ON 不生效，
+     *  系统仍会按「空闲」拉出屏保/Dream 盖住画面（声音照放）。这里每 30 秒上报一次用户活动，
+     *  把 PowerManager 的空闲计时器顶回去；只在真正播放时触发，列表页照常待机屏保。
+     *  保留 KEEP_SCREEN_ON 不动：原生设备靠它，容器里靠这条兜底。 */
+    private val keepAwakeTick=object: Runnable {
+        @Suppress("DEPRECATION")
+        override fun run() {
+            if(screen=="player" && foreground && !pausedForLifecycle && player?.playWhenReady==true) {
+                // userActivity(long,boolean) 不在公开 SDK 里（@hide），只能反射调用；失败就算了
+                runCatching {
+                    val pm=(getSystemService(POWER_SERVICE) as? android.os.PowerManager) ?: return@runCatching
+                    pm.javaClass.getMethod("userActivity",Long::class.javaPrimitiveType,Boolean::class.javaPrimitiveType)
+                        .invoke(pm,android.os.SystemClock.uptimeMillis(),false)
+                }
+            }
+            main.postDelayed(this,30_000L)
+        }
+    }
     private fun refreshScreenOn() {
         if(remoteHolding || thirdWantsScreenOn || playerScreenOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -9227,6 +9253,203 @@ class MainActivity: Activity() {
         }
     }
 
+    // ================= 手机触控板（指针） =================
+    /** 光标尺寸：空心环外径约 24dp（含光晕控件 30dp），华为那种「一圈光」的观感。 */
+    private fun pointerCursorSize()=dp(30)
+
+    /** 光标静止多久自动隐藏：鼠标式行为，不然它会一直挂在画面上挡内容。 */
+    private val pointerIdleHide=object: Runnable {
+        override fun run() { hidePointerCursor() }
+    }
+    /**
+     * 绝对指向：按屏幕比例直接摆放光标（陀螺仪用）。
+     *
+     * 与相对位移的区别：相对位移靠电视端累加，一次丢包或一次死区就把偏差永久留在光标上；
+     * 绝对指向每帧都给目标位置，误差不累积，抬手就能指到角落。
+     */
+    private fun remotePointerAbs(cmd: RemoteCommand.PointerAbs): Boolean {
+        val host=if(::overlay.isInitialized) overlay else root
+        val w=host.width.takeIf { it>0 } ?: resources.displayMetrics.widthPixels
+        val h=host.height.takeIf { it>0 } ?: resources.displayMetrics.heightPixels
+        pointerX=cmd.x*w; pointerY=cmd.y*h
+        val cursor=ensurePointerCursor()
+        val size=pointerCursorSize()
+        cursor.x=(pointerX-size/2f).coerceIn(0f,(w-size).toFloat())
+        cursor.y=(pointerY-size/2f).coerceIn(0f,(h-size).toFloat())
+        cursor.visibility=View.VISIBLE
+        schedulePointerHide()
+        val loc=IntArray(2); host.getLocationOnScreen(loc)
+        val target=focusableAt(root,pointerX+loc[0],pointerY+loc[1])
+            ?: nearestFocusable(root,pointerX+loc[0],pointerY+loc[1],minOf(w,h)*0.16f)
+        if(target!=null && !target.hasFocus()) target.requestFocus()
+        return true
+    }
+
+    private fun hidePointerCursor() {
+        main.removeCallbacks(pointerIdleHide)
+        pointerCursor?.visibility=View.GONE
+    }
+    private fun schedulePointerHide() {
+        main.removeCallbacks(pointerIdleHide)
+        main.postDelayed(pointerIdleHide,3_000L)
+    }
+
+    /**
+     * 圆点光标（对齐华为灵犀指向遥控）：白芯 + 暖色光晕 + 柔和投影。
+     * 移动时形状不变（用户 2026-12-12 明确不要拉伸动画），只有位置跟手。
+     */
+    private inner class PointerCursorView(ctx: android.content.Context) : View(ctx) {
+        private val glow=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val ring=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style=android.graphics.Paint.Style.STROKE; color=Color.argb(240,255,255,255)
+            strokeWidth=dp(2.2f).toFloat(); isAntiAlias=true
+        }
+        private val rim=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style=android.graphics.Paint.Style.STROKE; color=Color.argb(70,0,0,0)
+            strokeWidth=dp(4.2f).toFloat()
+        }
+        init { setLayerType(LAYER_TYPE_SOFTWARE,null) }
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val cx=width/2f; val cy=height/2f
+            val r=width/2f-dp(3f)
+            // 外圈柔光：让环在深浅底上都有存在感，但中心保持透空（内容不被挡住）
+            glow.shader=android.graphics.RadialGradient(cx,cy,r*0.5f,
+                intArrayOf(Color.argb(70,255,255,255),Color.argb(22,255,255,255),Color.TRANSPARENT),
+                floatArrayOf(0f,0.65f,1f),android.graphics.Shader.TileMode.CLAMP)
+            canvas.drawCircle(cx,cy,width/2f,glow)
+            // 环外压一圈淡黑：白环落在白底海报上也分得开
+            canvas.drawCircle(cx,cy,r,rim)
+            canvas.drawCircle(cx,cy,r,ring)
+        }
+    }
+
+    /** 光标视图挂在 overlay 上（和过渡层同一宿主），第一次用到时才创建。 */
+    private fun ensurePointerCursor(): View {
+        pointerCursor?.let { if(it.parent!=null) return it }
+        val size=pointerCursorSize()
+        val dot=PointerCursorView(this)
+        dot.isClickable=false; dot.isFocusable=false
+        val host=if(::overlay.isInitialized) overlay else root
+        host.addView(dot,FrameLayout.LayoutParams(size,size))
+        pointerCursor=dot
+        return dot
+    }
+
+    /** 屏幕坐标下命中最深的一个可聚焦控件：卡片、按钮都按这一套走，不用管它长什么样。 */
+    private fun focusableAt(container: android.view.ViewGroup,x: Float,y: Float): View? {
+        for(i in container.childCount-1 downTo 0) {
+            val child=container.getChildAt(i)
+            if(child.visibility!=View.VISIBLE || child.width<=0 || child.height<=0) continue
+            val loc=IntArray(2); child.getLocationOnScreen(loc)
+            if(x<loc[0] || x>=loc[0]+child.width || y<loc[1] || y>=loc[1]+child.height) continue
+            // 网格列表：直接问 RecyclerView 这一下压的是哪个 item，比自己递归稳（卡片外面还套着动画层）
+            if(child is androidx.recyclerview.widget.RecyclerView) {
+                val item=child.findChildViewUnder(x-loc[0],y-loc[1])
+                if(item!=null) {
+                    if(item is android.view.ViewGroup) focusableAt(item,x,y)?.let { hit -> return hit }
+                    if(item.isFocusable) return item
+                }
+                continue
+            }
+            if(child is android.view.ViewGroup) focusableAt(child,x,y)?.let { hit -> return hit }
+            if(child.isFocusable) return child
+        }
+        return null
+    }
+
+    /**
+     * 在屏幕坐标派发一次合成触摸。
+     *
+     * 不走 `currentFocus.performClick()`：焦点可能还停在上一个控件上，会「看着点这张、实际开了上一张」。
+     * 直接按坐标派发 ACTION_DOWN/UP，谁在那个像素上就谁响应，和真手指点一样。
+     */
+    private fun tapAt(screenX: Float, screenY: Float) {
+        // 一定要派发给内容宿主 root：overlay 只是光标/过渡层的浮层，事件给它谁也收不到
+        val host=root
+        val loc=IntArray(2); host.getLocationOnScreen(loc)
+        val x=screenX-loc[0]; val y=screenY-loc[1]
+        val now=android.os.SystemClock.uptimeMillis()
+        val down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,x,y,0).apply {
+            source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+        }
+        val up=MotionEvent.obtain(now,now+40,MotionEvent.ACTION_UP,x,y,0).apply {
+            source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+        }
+        runCatching { host.dispatchTouchEvent(down) }
+        main.postDelayed({ runCatching { host.dispatchTouchEvent(up) } },40)
+        android.util.Log.i("HongguoTV","Pointer tap=(${x.toInt()},${y.toInt()})")
+    }
+
+    /** 光标落在空隙/列表边缘时的兜底：在给定半径内找最近的可聚焦控件（按矩形中心距算）。 */
+    private fun nearestFocusable(container: android.view.ViewGroup,x: Float,y: Float,radius: Float): View? {
+        var best: View?=null; var bestD=Float.MAX_VALUE
+        fun walk(g: android.view.ViewGroup) {
+            for(i in 0 until g.childCount) {
+                val child=g.getChildAt(i)
+                if(child.visibility!=View.VISIBLE || child.width<=0 || child.height<=0) continue
+                val loc=IntArray(2); child.getLocationOnScreen(loc)
+                // 按「矩形与光标的距离」剪枝：以前用容器中心距，列表容器中心离得远就整棵被剪掉，
+                // 于是压在卡片上的光标也找不到任何目标（2026-12-12 电视实测）。
+                val dx=when {
+                    x<loc[0] -> loc[0]-x
+                    x>loc[0]+child.width -> x-(loc[0]+child.width)
+                    else -> 0f
+                }
+                val dy=when {
+                    y<loc[1] -> loc[1]-y
+                    y>loc[1]+child.height -> y-(loc[1]+child.height)
+                    else -> 0f
+                }
+                val d=kotlin.math.hypot(dx.toDouble(),dy.toDouble()).toFloat()
+                if(d>=radius) continue
+                if(child.isFocusable && d<bestD) { best=child; bestD=d }
+                if(child is android.view.ViewGroup) walk(child)
+            }
+        }
+        walk(container)
+        return best
+    }
+
+    /**
+     * 手机触控板指令：移动光标 + 在光标位置聚焦；tap 时点一下光标下的控件。
+     *
+     * 不做像素级悬停：电视 UI 是焦点式的，光标只是「帮你找到那一格」，
+     * 落在卡片缝隙里会吸附到最近的可聚焦控件（比照遥控方向键的行为）。
+     * 播放页不接管（沿用拖动进度/上下换集那套手势），返回 false 让手机端知道没受理。
+     */
+    private fun remotePointer(cmd: RemoteCommand.Pointer): Boolean {
+        if(screen=="player") return false
+        val host=if(::overlay.isInitialized) overlay else root
+        val w=host.width.takeIf { it>0 } ?: resources.displayMetrics.widthPixels
+        val h=host.height.takeIf { it>0 } ?: resources.displayMetrics.heightPixels
+        if(pointerX.isNaN()) { pointerX=w/2f; pointerY=h/2f }
+        // 归中：直接回屏幕中心（手机端按「归中」时应有可见反馈，只重置姿态看着像没反应）
+        if(cmd.center) { pointerX=w/2f; pointerY=h/2f }
+        // 切走触摸/指向模式：立刻收起光标，别让它在别的页面上继续挂着
+        if(cmd.hide) { hidePointerCursor(); return true }
+        if(!cmd.tap && !cmd.center) {
+            // 0.22 屏：手机滑一屏大约走完整个电视屏幕，比 1:1 映射好控
+            val step=minOf(w,h)*0.22f
+            pointerX=(pointerX+cmd.dx*step).coerceIn(0f,w-1f)
+            pointerY=(pointerY+cmd.dy*step).coerceIn(0f,h-1f)
+        }
+        val cursor=ensurePointerCursor()
+        val size=pointerCursorSize()
+        val loc=IntArray(2); host.getLocationOnScreen(loc)
+        // 圆点的中心就是热点
+        cursor.x=pointerX-size/2f; cursor.y=pointerY-size/2f
+        cursor.visibility=View.VISIBLE
+        // 3 秒没有新的位移就藏起来；再动一下立刻出现
+        schedulePointerHide()
+        // 光标在主窗口坐标系里，命中测试要换成屏幕坐标
+        val tx=pointerX+loc[0]; val ty=pointerY+loc[1]
+        // 先精确命中；落空时退一步找最近的可聚焦控件（避免「看着压在卡片上却点了上一张」）
+        val target=focusableAt(root,tx,ty) ?: nearestFocusable(root,tx,ty,minOf(w,h)*0.18f)
+        if(target!=null && !target.hasFocus()) target.requestFocus()
+        if(cmd.tap) tapAt(tx,ty)
+        return true
+    }
+
     /** 语音动作的回执：短提示，不打断画面，也不抢焦点。 */
     private fun voiceSay(message: String) {
         Toast.makeText(this@MainActivity, L10n.tr(message),Toast.LENGTH_SHORT).show()
@@ -9243,6 +9466,9 @@ class MainActivity: Activity() {
         is RemoteCommand.Open -> remoteOpenModule(cmd.module)
         is RemoteCommand.Watch -> remoteWatch(cmd.query,cmd.episode)
         is RemoteCommand.Say -> remoteSay(cmd.text)
+        is RemoteCommand.Pointer -> remotePointer(cmd)
+        is RemoteCommand.PointerAbs -> remotePointerAbs(cmd)
+        is RemoteCommand.Dpad -> { hidePointerCursor(); remoteController.navigate(cmd) }
         else -> if(cmd.isPlayback) remoteTarget()?.apply(cmd)==true else remoteController.navigate(cmd)
     }
 
@@ -9708,6 +9934,9 @@ class MainActivity: Activity() {
             is RemoteCommand.Watch -> remoteWatch(cmd.query,cmd.episode)
             is RemoteCommand.Say -> remoteSay(cmd.text)
             is RemoteCommand.Act -> remoteAct(cmd)
+            is RemoteCommand.Pointer -> remotePointer(cmd)
+            is RemoteCommand.PointerAbs -> remotePointerAbs(cmd)
+            is RemoteCommand.Dpad -> { hidePointerCursor(); navigate(cmd) }
             else -> false
         }
         override fun onClientsChanged(clients: Int) {
@@ -9919,6 +10148,8 @@ class MainActivity: Activity() {
         autoStartRemote()
         startXiaoAi()
         startAutoCloudSync()
+        // 播放期间防系统息屏的兜底心跳（issue #55，Waydroid 上 KEEP_SCREEN_ON 不生效）
+        main.removeCallbacks(keepAwakeTick); main.postDelayed(keepAwakeTick,30_000L)
         // 从「安装未知应用」授权页返回：同一个包继续安装，不用重新扫码
         pendingQuickApk?.let { apk -> if(Build.VERSION.SDK_INT<26 || packageManager.canRequestPackageInstalls()) { pendingQuickApk=null; installQuickApk(apk) } }
         if(library.isLoaded) {
